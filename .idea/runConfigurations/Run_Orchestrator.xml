@@ -1,0 +1,17 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Run Orchestrator" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="voice-clone-web" />
+    <working_directory value="$PROJECT_DIR$" />
+    <envs>
+      <env name="VC_DB_MODE" value="memory" />
+      <env name="VC_QUEUE_MODE" value="memory" />
+      <env name="VC_STORAGE_MODE" value="memory" />
+      <env name="VC_INFERENCE_MODE" value="mock" />
+    </envs>
+    <kind value="PACKAGE" />
+    <package value="github.com/luoruofeng/voice-clone-web/cmd/orchestrator" />
+    <directory value="$PROJECT_DIR$" />
+    <filePath value="$PROJECT_DIR$/cmd/orchestrator/main.go" />
+    <method v="2" />
+  </configuration>
+</component>

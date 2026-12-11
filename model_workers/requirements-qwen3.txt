@@ -1,0 +1,14 @@
+# Real-mode dependencies for the Qwen3-TTS worker.
+# Install on top of requirements-common.txt.
+#
+# Every version is pinned to the exact build validated with
+# Qwen3-TTS-12Hz-0.6B-Base. Bumping any of them can change the generated audio,
+# so bump them together with WORKER_WEIGHTS_SHA256.
+#
+# torch 2.6.0 for linux/x86_64 ships CUDA 12.4 kernels, matching the
+# nvidia/cuda:12.4.1 runtime base image in the Dockerfile.
+torch==2.6.0
+torchaudio==2.6.0
+numpy==2.1.3
+soundfile==0.13.1
+qwen-tts==0.1.0

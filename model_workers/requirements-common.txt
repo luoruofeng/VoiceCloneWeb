@@ -1,0 +1,4 @@
+# Shared worker runtime. Pinned to versions validated in CI.
+grpcio==1.86.0
+protobuf==7.37.0
+prometheus-client==0.26.0

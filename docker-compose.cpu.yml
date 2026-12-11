@@ -1,0 +1,16 @@
+# 无 GPU 的覆盖文件：worker 用 mock 推理（生成测试音），整条链路可在 CPU 上跑通。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d
+#
+# 只用于联调和验收，不要用于生产：mock 产出的是正弦音，不是语音。
+services:
+  qwen3-tts:
+    environment:
+      WORKER_MODEL_MODE: mock
+      WORKER_DEVICE: cpu
+      WORKER_WEIGHTS_SHA256: ""
+    # 空列表覆盖基础文件里的 GPU 申请，CPU 机器上也能起。
+    deploy:
+      resources:
+        reservations:
+          devices: []

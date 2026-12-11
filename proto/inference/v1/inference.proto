@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package inference.v1;
+
+option go_package = "github.com/luoruofeng/voice-clone-web/gen/inference/v1;inferencev1";
+
+// Inference is the only contract between the Go control plane and the Python
+// model worker. It is deliberately small: one synthesis call and one health
+// probe. Workers never accept public traffic and listen on an internal address
+// only.
+service Inference {
+  // Synthesize renders one text with a reference sample and writes the result
+  // to the path chosen by the control plane.
+  rpc Synthesize(SynthesizeRequest) returns (SynthesizeResponse);
+
+  // Health reports readiness so the control plane can turn a dead worker into
+  // fast 503s instead of a queue full of timeouts.
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+// AudioRef points at a file in the directory shared by the API and the worker.
+// Audio never travels through protobuf: 20 MiB samples do not belong in a
+// message, and both processes already see the same volume.
+message AudioRef {
+  // Absolute path of the reference sample.
+  string path = 1;
+  // Expected SHA-256 of the file; empty disables the check.
+  string sha256 = 2;
+}
+
+message SynthesizeRequest {
+  // voice_id is the cache key of the reference audio inside the worker.
+  string voice_id = 1;
+  AudioRef reference = 2;
+  // transcript of the reference sample; improves cloning similarity and may be
+  // empty.
+  string transcript = 3;
+  string text = 4;
+  // output_path is chosen by the control plane; workers must not invent paths.
+  string output_path = 5;
+  string format = 6;
+  int32 sample_rate = 7;
+  int32 max_output_seconds = 8;
+  // language is a hint such as "zh"; empty lets the model decide.
+  string language = 9;
+}
+
+message SynthesizeResponse {
+  string output_path = 1;
+  int32 duration_ms = 2;
+  int32 sample_rate = 3;
+  string format = 4;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ready = 1;
+  string model_version = 2;
+  int32 inflight = 3;
+}

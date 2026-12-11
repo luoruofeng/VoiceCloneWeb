@@ -1,0 +1,15 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Run Tests" type="GoTestRunConfiguration" factoryName="Go Test">
+    <module name="voice-clone-web" />
+    <working_directory value="$PROJECT_DIR$" />
+    <envs>
+      <env name="VC_LOG_LEVEL" value="debug" />
+    </envs>
+    <EXTENSION ID="GoTestRunConfiguration" />
+    <kind value="PACKAGE" />
+    <package value="github.com/luoruofeng/voice-clone-web/..." />
+    <directory value="$PROJECT_DIR$" />
+    <framework value="gotest" />
+    <method v="2" />
+  </configuration>
+</component>

@@ -1,0 +1,57 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.test
+coverage.out
+coverage.html
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# IDE (shared run configs live in .idea/runConfigurations; personal files ignored)
+.idea/*
+!.idea/runConfigurations/
+.vscode/
+*.iml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Model weights and artifacts (never commit multi-GB checkpoints)
+model_workers/weights/
+/weights/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+# Interrupted/resumed download leftovers (see scripts/download_weights.py)
+*.part
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local data
+/data/
+/tmp/
+*.log
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

@@ -1,0 +1,58 @@
+# 最小部署：API + 单模型 worker，两者共享 /data 目录。
+#
+#   docker compose up -d                                    # GPU + 真实模型（需 nvidia-container-toolkit）
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d
+#                                                           # 无 GPU：worker 用 mock 推理跑通全链路
+#
+# 真实模型权重不进镜像：放到 ./weights 后由 WORKER_WEIGHTS_SHA256 校验。
+services:
+  api:
+    build:
+      context: .
+      dockerfile: deployments/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      VC_ENV: development # 生产改成 production 并提供 32 位以上 VC_API_KEY
+      VC_API_KEY: ${VC_API_KEY:-dev-only-insecure-key-change-me}
+      VC_DATA_DIR: /data
+      VC_INFERENCE_MODE: grpc
+      VC_INFERENCE_QWEN3_ADDR: qwen3-tts:50051
+      VC_LOG_LEVEL: info
+    volumes:
+      - vc-data:/data
+    depends_on:
+      qwen3-tts:
+        condition: service_healthy
+    restart: unless-stopped
+
+  qwen3-tts:
+    build:
+      context: ./model_workers
+      dockerfile: Dockerfile
+      args:
+        # 权重目录 SHA-256，构建时钉死；留空则跳过校验（仅限 mock）
+        WORKER_WEIGHTS_SHA256: ${WORKER_WEIGHTS_SHA256:-}
+    environment:
+      WORKER_MODEL_MODE: ${WORKER_MODEL_MODE:-real}
+      WORKER_ENGINE: qwen3tts
+      WORKER_LISTEN_ADDR: 0.0.0.0:50051
+      WORKER_MODEL_PATH: /weights
+      WORKER_DEVICE: ${WORKER_DEVICE:-cuda:0}
+      WORKER_DTYPE: ${WORKER_DTYPE:-bfloat16}
+    volumes:
+      - vc-data:/data
+      - ./weights:/weights:ro
+    # 单卡串行：worker 只吃一张 GPU，API 侧并发也固定为 1。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    shm_size: 2gb
+    restart: unless-stopped
+
+volumes:
+  vc-data:

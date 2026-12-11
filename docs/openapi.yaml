@@ -1,0 +1,292 @@
+openapi: 3.0.3
+info:
+  title: Voice Clone Web
+  version: "3.0.0"
+  description: |
+    最小化声音克隆服务。四个业务接口：
+    `POST /v1/voices` 上传参考音频，`POST /v1/jobs` 提交文本数组，
+    `GET /v1/jobs/{jobId}` 轮询结果，`GET /v1/audio/{token}` 下载音频。
+    所有接口（除健康检查）都需要 `X-Api-Key`。
+servers:
+  - url: http://localhost:8080
+security:
+  - ApiKey: []
+paths:
+  /health/live:
+    get:
+      summary: 进程存活检查
+      security: []
+      responses:
+        "200":
+          description: 进程存活
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+  /v1/voices:
+    post:
+      summary: 上传参考音频并创建音色
+      description: |
+        `multipart/form-data`。音频边读边落盘，服务端用 ffprobe 校验真实容器、
+        时长（默认 3–30 秒）、采样率（≥16 kHz）、声道（≤2）、静音和削波。
+        校验通过后统一重采样为 24 kHz 单声道 WAV 并裁掉首尾静音，然后立即返回
+        `ready`，不占用 GPU。
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 音频文件，不超过 20 MiB
+                name:
+                  type: string
+                  maxLength: 64
+                transcript:
+                  type: string
+                  maxLength: 500
+                  description: 参考音频的文字内容，可提升克隆相似度
+      responses:
+        "201":
+          description: 音色已可用
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Voice" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/UnprocessableAudio" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      summary: 列出未删除的音色
+      responses:
+        "200":
+          description: 音色列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Voice" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/voices/{voiceId}:
+    delete:
+      summary: 删除音色及其参考音频
+      parameters:
+        - name: voiceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: 已删除 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/jobs:
+    post:
+      summary: 提交一批文本
+      description: |
+        立即返回 `202`，不等待 GPU。单条 500 字符以内，最多 20 条，总计 5000 字符以内。
+        队列满返回 `503 QUEUE_FULL`，模型熔断中返回 `503 MODEL_UNAVAILABLE`，都带 `Retry-After`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [voice_id, texts]
+              properties:
+                voice_id: { type: string }
+                texts:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: string
+                    maxLength: 500
+                format:
+                  type: string
+                  enum: [wav]
+                  default: wav
+                sample_rate:
+                  type: integer
+                  enum: [24000]
+                  default: 24000
+      responses:
+        "202":
+          description: 已入队
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string }
+                  status: { type: string, enum: [queued] }
+                  total: { type: integer }
+                  poll_url: { type: string }
+                  created_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+  /v1/jobs/{jobId}:
+    get:
+      summary: 查询批次进度与结果
+      description: |
+        `items` 长度恒等于提交时的 `texts` 长度，`index` 与输入顺序一一对应。
+        成功项返回短时有效的 `audio_url`。
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 批次状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/audio/{token}:
+    get:
+      summary: 下载一段合成音频
+      description: |
+        `token` 由服务端签发，绑定 job、index 和过期时间，不包含文件路径。
+        传输成功后服务端记录下载时间，宽限期结束后删除文件；再次访问返回 `410`。
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: WAV 音频
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+          content:
+            audio/wav:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "410": { $ref: "#/components/responses/Gone" }
+components:
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+  schemas:
+    Voice:
+      type: object
+      properties:
+        voice_id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [ready] }
+        duration_ms: { type: integer }
+        sample_rate: { type: integer }
+        created_at: { type: string, format: date-time }
+    Job:
+      type: object
+      properties:
+        job_id: { type: string }
+        status:
+          type: string
+          enum: [queued, running, succeeded, partial, failed, expired]
+        total: { type: integer }
+        done: { type: integer }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/JobItem" }
+    JobItem:
+      type: object
+      properties:
+        index: { type: integer }
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed, expired]
+        duration_ms: { type: integer }
+        audio_url: { type: string }
+        expires_at: { type: string, format: date-time }
+        error_code:
+          type: string
+          enum: [TIMEOUT, MODEL_ERROR, OUTPUT_INVALID, INTERNAL]
+        error_message: { type: string }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_ARGUMENT
+                - UNAUTHENTICATED
+                - NOT_FOUND
+                - GONE
+                - PAYLOAD_TOO_LARGE
+                - UNPROCESSABLE_AUDIO
+                - TOO_MANY_REQUESTS
+                - MODEL_UNAVAILABLE
+                - QUEUE_FULL
+                - INTERNAL
+            message: { type: string }
+            request_id: { type: string }
+  responses:
+    BadRequest:
+      description: 参数错误
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: API Key 缺失或错误
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Gone:
+      description: 结果已过期或已删除
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: 上传超过 20 MiB
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnprocessableAudio:
+      description: 音频不合格（时长、采样率、声道、静音、削波）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: 触发限流
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ServiceUnavailable:
+      description: 队列已满或模型不可用
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

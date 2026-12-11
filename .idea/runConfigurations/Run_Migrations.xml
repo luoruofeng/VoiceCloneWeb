@@ -1,0 +1,15 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Run Migrations" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="voice-clone-web" />
+    <working_directory value="$PROJECT_DIR$" />
+    <envs>
+      <env name="VC_DB_MODE" value="postgres" />
+      <env name="VC_DB_DSN" value="postgres://voiceclone:voiceclone@localhost:5432/voiceclone?sslmode=disable" />
+    </envs>
+    <kind value="PACKAGE" />
+    <package value="github.com/luoruofeng/voice-clone-web/cmd/migrate" />
+    <directory value="$PROJECT_DIR$" />
+    <filePath value="$PROJECT_DIR$/cmd/migrate/main.go" />
+    <method v="2" />
+  </configuration>
+</component>
