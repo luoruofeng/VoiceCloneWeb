@@ -105,6 +105,7 @@ class Qwen3TTSBackend:
                 text="你好。",
                 language="Chinese",
                 ref_audio=self._silence_reference(torch),
+                x_vector_only_mode=True,
             )
         except Exception as exc:  # noqa: BLE001 - warmup must not be fatal
             log.warning("warmup failed, continuing: %s", exc)
@@ -159,6 +160,11 @@ class Qwen3TTSBackend:
             # The reference transcript sharpens the clone; the installed package
             # ignores it when the keyword is not supported.
             kwargs["ref_text"] = transcript
+            kwargs["x_vector_only_mode"] = False
+        else:
+            # Without a reference transcript the package requires speaker
+            # embedding-only mode (ICL mode refuses an empty ref_text).
+            kwargs["x_vector_only_mode"] = True
 
         started = time.time()
         wavs, sample_rate = _call_supported(self.model.generate_voice_clone, kwargs)

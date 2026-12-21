@@ -70,5 +70,44 @@ class BackendReferenceTest(unittest.TestCase):
         self.assertEqual(len(loads), 2)
 
 
+class BackendSynthesisTest(unittest.TestCase):
+    def _run(self, transcript):
+        backend = Qwen3TTSBackend(make_config())
+        captured = {}
+
+        class FakeModel:
+            def generate_voice_clone(self, **kwargs):
+                captured.update(kwargs)
+                return [[0.1, -0.1]], 24000
+
+        backend.model = FakeModel()
+        with mock.patch(
+            "qwen3_tts_worker.backend._load_reference",
+            return_value=([0.0], 24000),
+        ):
+            samples, rate = backend.synthesize(
+                "你好。",
+                voice_id="v1",
+                reference_sha256="sha",
+                reference_path="/data/ref.wav",
+                transcript=transcript,
+                language="zh",
+                should_cancel=lambda: False,
+            )
+        self.assertEqual(rate, 24000)
+        self.assertEqual(samples, [0.1, -0.1])
+        return captured
+
+    def test_empty_transcript_uses_speaker_embedding_mode(self):
+        kwargs = self._run("")
+        self.assertTrue(kwargs["x_vector_only_mode"])
+        self.assertNotIn("ref_text", kwargs)
+
+    def test_transcript_enables_icl_mode(self):
+        kwargs = self._run("参考文本")
+        self.assertEqual(kwargs["ref_text"], "参考文本")
+        self.assertFalse(kwargs["x_vector_only_mode"])
+
+
 if __name__ == "__main__":
     unittest.main()
