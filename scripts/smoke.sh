@@ -49,7 +49,7 @@ with wave.open(path, "wb") as out:
         frames += struct.pack("<h", int(value * 32767))
     out.writeframes(bytes(frames))
 PY
-  echo "生成占位参考音频: $REF（真实冒烟请用 REF=你的录音.wav 覆盖）"
+  echo "生成占位参考音频: ${REF}（真实冒烟请用 REF=你的录音.wav 覆盖）"
 fi
 
 echo "==> 1/4 上传参考音频"
@@ -105,7 +105,7 @@ for idx in $(printf '%s' "$job" | jindices succeeded); do
   header=$(head -c 4 "$file")
   size=$(wc -c < "$file" | tr -d ' ')
   if [ "$header" != "RIFF" ] || [ "$size" -lt 44 ]; then
-    echo "    item $idx 不是合法 WAV（header=$header size=$size）" >&2
+    echo "    item $idx 不是合法 WAV（header=$header size=${size}）" >&2
     exit 1
   fi
   downloaded=$((downloaded + 1))
@@ -117,5 +117,5 @@ if [ "$downloaded" -eq 0 ]; then
   exit 1
 fi
 
-python3 -c "print(f'\n单条平均耗时 T ≈ {($last_at - $submit_at) / $downloaded:.2f}s（$downloaded 条，job 状态 $status）')"
+python3 -c "print(f'\n单条平均耗时 T ≈ {($last_at - $submit_at) / $downloaded:.2f}s（$downloaded 条，job 状态 ${status}）')"
 echo "结果目录: $OUT_DIR"
