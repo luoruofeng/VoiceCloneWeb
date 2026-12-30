@@ -176,6 +176,67 @@ docker compose up -d --build
 
 ---
 
+## 上线部署与平台选型分析
+
+### 1. 各模块第三方依赖与硬件需求
+
+`VoiceCloneWeb` 虽然将视频解码、混音、滤镜与封装全部放在了浏览器端，但完整上线仍分为 3 层，对托管平台的要求差异很大：
+
+| 模块 | 代码位置 | 必须安装的第三方工具 / 依赖 | 硬件需求 | 免费平台能否运行 |
+| --- | --- | --- | --- | --- |
+| **前端 UI** | `web/`、`deployments/Caddyfile` | 构建需 Node.js 22，上线后为纯静态包；需支持配置 `COOP/COEP` HTTP 响应头（用于开启 `SharedArrayBuffer` / WebCodecs） | 无（纯静态） | **完全免费**（Cloudflare Pages / Vercel / Netlify） |
+| **Go 控制面后端** | `cmd/server/main.go`、`deployments/Dockerfile` | 必须安装系统级 **`ffmpeg` / `ffprobe`**（用于校验上传的参考音频，缺少会拒绝上传），内置 SQLite 无需外部数据库；需支持 SSE 长连接且禁缓冲 | 极低（1 核 512MB–1GB 内存即可） | **可免费/极低价跑**（Render 免费版 / 轻量 VPS） |
+| **Python AI 推理层** | `model_workers/`、`scripts/download_weights.py` | **NVIDIA CUDA 12.4 + cuDNN**、Python 3.10+、**PyTorch 2.6**、`torchaudio`、`qwen-tts`、`ffmpeg`、约 **1.8GB+ 的 `Qwen3-TTS-12Hz-0.6B-Base` 模型权重**（以及可选的 `faster-whisper` / `demucs`） | **需要 NVIDIA GPU**（推荐 ≥ 8GB 显存，共享内存 `shm_size ≥ 2GB`） | **常规免费平台无法运行**（无 GPU 且 512MB–1GB 内存会直接 OOM） |
+
+> **当前代码接入说明**：
+> - **Qwen3-TTS 声音克隆**与 **OpenAI 兼容翻译**（`internal/translate/service.go`，配置 `VC_TRANSLATE_API_URL` 即可直连 DeepSeek / Gemini / 通义千问等外部 API，不占本地算力）均已完整接入。
+> - **ASR 语音识别**（`cmd/server/main.go` 默认传 `nil` 走 `MockEngine`）与 **人声/背景音分离**（`internal/separate/service.go` 当前为文件拷贝占位）在主入口尚未默认挂载真实 `faster-whisper` / `demucs` Worker。
+> - 仅启用 `docker-compose.cpu.yml` 的 `mock` 模式虽无需 GPU，但输出为正弦测试音而非人声，且 `VC_ENV=production` 会强制禁止使用 `mock`。
+
+### 2. 为什么 GitHub Pages 与常规免费平台跑不动完整项目？
+
+- **GitHub Pages**：仅支持静态 HTML/JS/CSS，无法运行 Go 服务、无法安装 `ffmpeg`、更无法运行 Python GPU 推理；且不支持自定义 HTTP 响应头（难以原生下发 `COOP/COEP`）。
+- **Vercel / Netlify / Cloudflare Pages**：非常适用于托管前端静态包（且原生支持配置 `COOP/COEP` 响应头），但 Serverless 函数有体积与超时限制且无 GPU，无法容纳 PyTorch 与模型权重。
+- **Render / Koyeb / Fly.io 免费版**：虽然支持 Docker（可装 `ffmpeg` 跑 Go 后端），但免费实例仅 512MB 左右内存且无 GPU，加载 PyTorch 与模型权重会直接 OOM；纯 CPU 推理速度亦无法满足在线使用。
+
+### 3. 高性价比与免费上线方案对比
+
+> **避坑提示**：个人或早期项目不建议直接租用包月传统 GPU 云服务器（单张 T4/A10 通常 ¥1,500–4,000/月，闲置成本极高）。建议按场景选择以下 4 种方案：
+
+#### 方案一：接近 0 成本运行真实自托管模型（个人 / 低流量推荐）
+
+采用**前后端 + Serverless GPU 拆分架构**：
+
+- **前端**：托管于 **Cloudflare Pages** 或 **Vercel**（**永久免费**，自带全球 CDN、HTTPS 与自定义 `COOP/COEP` 响应头）。
+- **Go 后端**：部署于 **Oracle Cloud 永久免费 ARM 实例**（4 核 24GB），或国内腾讯/阿里云轻量应用服务器（约 **¥30–60/年**），容器内安装 `ffmpeg` 与 SQLite。
+- **AI 推理（TTS / ASR）**：部署至 **按秒计费 Serverless GPU 平台**（无请求时缩容至 0，不产生费用）：
+  - **海外首选 Modal**：每月赠送 **$30 免费额度**，专为 Python + PyTorch + GPU 设计，个人低流量几乎零成本。
+  - **国内备选**：**阿里云函数计算 FC（GPU 版）**，按调用时长秒级计费。
+- **翻译**：通过 `VC_TRANSLATE_API_URL` 接入 DeepSeek / Gemini / 通义千问等按量 API。
+- **架构注意**：当前 `docker-compose.yml` 中 Go API 与 Python Worker 通过共享本地 `/data` 卷传递文件路径；拆分跨机部署时，需调整为通过 gRPC/HTTP 直接传输音频字节流或短时下载链接。
+
+#### 方案二：最省心、最适合正式运营（无 GPU 运维，纯接商用 API）
+
+- **前端**：Cloudflare Pages（**免费**）。
+- **Go 后端**：普通 CPU 轻量服务器（¥30–60/年，仅需安装 `ffmpeg`）。
+- **AI 能力全部接入按量付费外部 API**：
+  - 声音克隆 TTS：阿里云百炼（CosyVoice / Qwen-TTS API）、Fish Audio、MiniMax、ElevenLabs 等。
+  - 语音识别 ASR：Groq Whisper（含免费额度）、阿里云百炼 Paraformer、OpenAI Whisper API。
+  - 字幕翻译：DeepSeek / Gemini / 通义千问 API。
+- **优势**：无需维护 CUDA / PyTorch / 权重校验与冷启动问题，按用量计费，低流量阶段月成本仅数元至数十元。
+
+#### 方案三：完全免费演示 / 作品集展示
+
+- **本地主机 + 内网穿透（¥0）**：在本地 Apple Silicon Mac 或 NVIDIA 显卡主机运行服务，通过 **Cloudflare Tunnel（免费）** 绑定公网域名对外访问（适合演示与小范围自用，关机即停）。
+- **Hugging Face Spaces / 魔搭创空间**：Hugging Face Spaces 免费提供 **2 核 16GB 内存 + 50GB 磁盘**的 Docker 容器（可运行前端 + Go + Mock，或低速 CPU 演示；升级 Pro $9/月可使用共享 ZeroGPU；免费实例 48 小时无访问自动休眠）。
+
+#### 方案四：`docker-compose.yml` 零改动直接上线（短期测试 / 演示）
+
+- **国内**：**AutoDL / 恒源云** 按小时租用 RTX 3090 / 4090（约 **¥1.5–2.5/小时**），需要演示时开机，用完关机停费。
+- **海外**：**RunPod / Vast.ai** 按小时租用 RTX 3090 / L4（约 **$0.2–$0.4/小时**）。
+
+---
+
 ## 许可与合规说明
 
 - 使用声音克隆导出的视频会展示清晰的 AI 合成提示，请确保拥有参考人声的合法授权并遵守当地 AI 生成内容标识规范。
