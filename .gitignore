@@ -1,6 +1,11 @@
 # Build output
 /bin/
 /dist/
+web/dist/
+web/node_modules/
+web/test-results/
+web/playwright-report/
+*.tsbuildinfo
 *.exe
 *.test
 coverage.out

@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -48,9 +50,20 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "audio/wav")
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(file.Name())), ".")
+	contentType := "audio/wav"
+	switch ext {
+	case "opus":
+		contentType = "audio/ogg"
+	case "m4a":
+		contentType = "audio/mp4"
+	default:
+		ext = "wav"
+	}
+
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-	w.Header().Set("Content-Disposition", `attachment; filename="`+jobID+`-`+strconv.Itoa(index)+`.wav"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+jobID+`-`+strconv.Itoa(index)+`.`+ext+`"`)
 	w.WriteHeader(http.StatusOK)
 	if _, err := io.Copy(w, file); err != nil {
 		// The client went away mid transfer: keep the file for a retry.

@@ -6,7 +6,7 @@ BASE_URL ?= http://127.0.0.1:8080
 API_KEY ?= dev-only-insecure-key-change-me
 COMPOSE ?= docker compose
 
-.PHONY: help run build test test-race e2e smoke worker-check vet fmt fmt-check cover clean reset-data py-test weights weights-check docker up up-cpu down logs
+.PHONY: help run build test test-race test-all e2e smoke worker-check vet fmt fmt-check cover clean reset-data py-test weights weights-check docker up up-cpu down logs web-dev web-build web-test gen-api-client
 
 help:
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -77,3 +77,20 @@ down: ## 停止并移除容器（保留数据卷）
 
 logs: ## 跟踪容器日志
 	$(COMPOSE) logs -f
+
+web-dev: ## 启动前端开发服务器 (Vite + COOP/COEP)
+	cd web && npm run dev
+
+web-build: ## 构建前端生产静态包到 web/dist
+	cd web && npm run build
+
+web-test: ## 运行前端单元测试 (Vitest)
+	cd web && npm test
+
+gen-api-client: ## 从 docs/openapi.yaml 生成前端强类型 API 客户端
+	cd web && npm run gen:api
+
+test-all: ## 运行 Go + Python + 前端全量测试
+	$(GO) test -race ./...
+	cd model_workers && python3 -m unittest discover -s tests -t . -v
+	cd web && npm test

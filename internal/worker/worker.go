@@ -32,11 +32,28 @@ type Options struct {
 	Now              func() time.Time
 }
 
+// JobEvent is emitted to SSE subscribers whenever an item finishes or a job settles.
+type JobEvent struct {
+	Type         string `json:"type"` // "item" | "done"
+	JobID        string `json:"job_id"`
+	JobStatus    string `json:"job_status,omitempty"`
+	Done         int    `json:"done,omitempty"`
+	Total        int    `json:"total,omitempty"`
+	Index        int    `json:"index,omitempty"`
+	Status       string `json:"status,omitempty"`
+	DurationMS   int    `json:"duration_ms,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
 // Worker consumes job ids and renders their texts.
 type Worker struct {
-	opts  Options
-	queue chan string
-	wg    sync.WaitGroup
+	opts    Options
+	queue   chan string
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	subs    map[string]map[chan JobEvent]struct{}
+	cancels map[string]context.CancelFunc
 }
 
 // New validates the options and returns a worker.
@@ -65,7 +82,60 @@ func New(opts Options) (*Worker, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Worker{opts: opts, queue: make(chan string, opts.QueueSize)}, nil
+	return &Worker{
+		opts:    opts,
+		queue:   make(chan string, opts.QueueSize),
+		subs:    make(map[string]map[chan JobEvent]struct{}),
+		cancels: make(map[string]context.CancelFunc),
+	}, nil
+}
+
+// Subscribe registers a channel to receive live JobEvents for jobID.
+func (w *Worker) Subscribe(jobID string) (<-chan JobEvent, func()) {
+	ch := make(chan JobEvent, 64)
+	w.mu.Lock()
+	if w.subs[jobID] == nil {
+		w.subs[jobID] = make(map[chan JobEvent]struct{})
+	}
+	w.subs[jobID][ch] = struct{}{}
+	w.mu.Unlock()
+	unsub := func() {
+		w.mu.Lock()
+		if m, ok := w.subs[jobID]; ok {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(w.subs, jobID)
+			}
+		}
+		w.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (w *Worker) publish(jobID string, evt JobEvent) {
+	w.mu.Lock()
+	m := w.subs[jobID]
+	targets := make([]chan JobEvent, 0, len(m))
+	for ch := range m {
+		targets = append(targets, ch)
+	}
+	w.mu.Unlock()
+	for _, ch := range targets {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+}
+
+// Cancel aborts an in-flight job immediately if it is currently executing.
+func (w *Worker) Cancel(jobID string) {
+	w.mu.Lock()
+	cancel, ok := w.cancels[jobID]
+	w.mu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
 }
 
 // TryEnqueue hands a job to the worker. It never blocks: a full queue is
@@ -138,40 +208,55 @@ func (w *Worker) processJob(ctx context.Context, jobID string) {
 	// persist the result, then stop before claiming the next one. WithoutCancel
 	// keeps values (logging) but drops the cancellation that SIGTERM triggers.
 	drain := context.WithoutCancel(ctx)
+	jobCtx, cancelJob := context.WithCancel(drain)
+	w.mu.Lock()
+	w.cancels[jobID] = cancelJob
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.cancels, jobID)
+		w.mu.Unlock()
+		cancelJob()
+	}()
 
 	job, err := w.opts.Store.GetJob(drain, jobID)
 	if err != nil {
 		w.opts.Logger.Error("load job", "job_id", jobID, "error", err)
 		return
 	}
-	voice, voiceErr := w.opts.Store.GetVoice(drain, job.VoiceID)
-	if voiceErr != nil {
-		for _, it := range job.Items {
-			if it.Status != domain.ItemQueued {
-				continue
+
+	var voice *domain.Voice
+	if job.VoiceType != "preset" {
+		v, voiceErr := w.opts.Store.GetVoice(drain, job.VoiceID)
+		if voiceErr != nil {
+			for _, it := range job.Items {
+				if it.Status != domain.ItemQueued {
+					continue
+				}
+				if !w.claim(drain, jobID, it.Index) {
+					continue
+				}
+				w.finish(drain, jobID, it.Index, "", 0, &domain.ItemError{
+					Code: domain.ItemErrorInternal, Message: "voice is no longer available",
+				})
 			}
-			if !w.claim(drain, jobID, it.Index) {
-				continue
-			}
-			w.finish(drain, jobID, it.Index, "", 0, &domain.ItemError{
-				Code: domain.ItemErrorInternal, Message: "voice is no longer available",
-			})
+			w.settle(drain, jobID)
+			return
 		}
-		w.settle(drain, jobID)
-		return
+		voice = v
 	}
 
 	for _, it := range job.Items {
 		if it.Status != domain.ItemQueued {
 			continue
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || jobCtx.Err() != nil {
 			break
 		}
 		if !w.claim(drain, jobID, it.Index) {
 			continue
 		}
-		w.render(drain, job, it, voice)
+		w.render(jobCtx, drain, job, it, voice)
 	}
 	w.settle(drain, jobID)
 }
@@ -185,27 +270,38 @@ func (w *Worker) claim(ctx context.Context, jobID string, index int) bool {
 	return ok
 }
 
-func (w *Worker) render(ctx context.Context, job *domain.Job, item *domain.Item, voice *domain.Voice) {
+func (w *Worker) render(jobCtx, persistCtx context.Context, job *domain.Job, item *domain.Item, voice *domain.Voice) {
 	started := w.opts.Now()
-	outPath, err := w.opts.Blobs.PrepareOutput(job.ID, item.Index)
+	format := job.Format
+	if format == "" {
+		format = w.opts.Format
+	}
+	outPath, err := w.opts.Blobs.PrepareOutputWithFormat(job.ID, item.Index, format)
 	if err != nil {
-		w.finish(ctx, job.ID, item.Index, "", 0, &domain.ItemError{Code: domain.ItemErrorInternal, Message: "could not allocate output"})
+		w.finish(persistCtx, job.ID, item.Index, "", 0, &domain.ItemError{Code: domain.ItemErrorInternal, Message: "could not allocate output"})
 		return
 	}
 
-	itemCtx, cancel := context.WithTimeout(ctx, w.opts.ItemTimeout)
-	defer cancel()
-	result, err := w.opts.TTS.Synthesize(itemCtx, tts.Request{
-		VoiceID:          voice.ID,
-		ReferencePath:    voice.SamplePath,
-		ReferenceSHA256:  voice.SampleSHA256,
-		Transcript:       voice.Transcript,
+	req := tts.Request{
 		Text:             item.Text,
-		Format:           w.opts.Format,
+		Language:         job.Language,
+		Format:           format,
 		SampleRate:       w.opts.SampleRate,
 		OutputPath:       outPath,
 		MaxOutputSeconds: w.opts.MaxOutputSeconds,
-	})
+	}
+	if voice != nil {
+		req.VoiceID = voice.ID
+		req.ReferencePath = voice.SamplePath
+		req.ReferenceSHA256 = voice.SampleSHA256
+		req.Transcript = voice.Transcript
+	} else {
+		req.VoiceID = job.PresetVoiceID
+	}
+
+	itemCtx, cancel := context.WithTimeout(jobCtx, w.opts.ItemTimeout)
+	defer cancel()
+	result, err := w.opts.TTS.Synthesize(itemCtx, req)
 	if err != nil {
 		_ = os.Remove(outPath)
 		code := domain.ItemErrorModel
@@ -219,7 +315,7 @@ func (w *Worker) render(ctx context.Context, job *domain.Job, item *domain.Item,
 		}
 		w.opts.Logger.Warn("synthesis failed", "job_id", job.ID, "index", item.Index,
 			"code", code, "error", err, "elapsed_ms", time.Since(started).Milliseconds())
-		w.finish(ctx, job.ID, item.Index, "", 0, &domain.ItemError{Code: code, Message: "synthesis failed"})
+		w.finish(persistCtx, job.ID, item.Index, "", 0, &domain.ItemError{Code: code, Message: "synthesis failed"})
 		return
 	}
 
@@ -228,18 +324,32 @@ func (w *Worker) render(ctx context.Context, job *domain.Job, item *domain.Item,
 	info, statErr := os.Stat(outPath)
 	if statErr != nil || info.Size() == 0 {
 		_ = os.Remove(outPath)
-		w.finish(ctx, job.ID, item.Index, "", 0, &domain.ItemError{
+		w.finish(persistCtx, job.ID, item.Index, "", 0, &domain.ItemError{
 			Code: domain.ItemErrorOutputInvalid, Message: "worker produced no audio",
 		})
 		return
 	}
-	w.finish(ctx, job.ID, item.Index, outPath, result.DurationMS, nil)
+	w.finish(persistCtx, job.ID, item.Index, outPath, result.DurationMS, nil)
 }
 
 func (w *Worker) finish(ctx context.Context, jobID string, index int, path string, durationMS int, itemErr *domain.ItemError) {
 	if _, err := w.opts.Store.FinishItem(ctx, jobID, index, path, durationMS, itemErr); err != nil {
 		w.opts.Logger.Error("finish item", "job_id", jobID, "index", index, "error", err)
+		return
 	}
+	evt := JobEvent{
+		Type:       "item",
+		JobID:      jobID,
+		Index:      index,
+		Status:     string(domain.ItemSucceeded),
+		DurationMS: durationMS,
+	}
+	if itemErr != nil {
+		evt.Status = string(domain.ItemFailed)
+		evt.ErrorCode = itemErr.Code
+		evt.ErrorMessage = itemErr.Message
+	}
+	w.publish(jobID, evt)
 }
 
 func (w *Worker) settle(ctx context.Context, jobID string) {
@@ -248,6 +358,13 @@ func (w *Worker) settle(ctx context.Context, jobID string) {
 		w.opts.Logger.Error("settle job", "job_id", jobID, "error", err)
 		return
 	}
+	w.publish(jobID, JobEvent{
+		Type:      "done",
+		JobID:     jobID,
+		JobStatus: string(job.Status),
+		Done:      job.Done,
+		Total:     job.Total,
+	})
 	w.opts.Logger.Info("job finished", "job_id", jobID, "status", job.Status,
 		"total", job.Total, "done", job.Done)
 }

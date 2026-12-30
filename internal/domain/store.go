@@ -14,10 +14,15 @@ type Store interface {
 	GetVoice(ctx context.Context, id string) (*Voice, error)
 	ListVoices(ctx context.Context) ([]*Voice, error)
 	DeleteVoice(ctx context.Context, id string, at time.Time) error
+	TouchVoice(ctx context.Context, id string, at time.Time) error
+	PurgeVoices(ctx context.Context, cutoff time.Time) ([]string, error)
+	ActiveVoiceIDs(ctx context.Context) (map[string]struct{}, error)
 
 	// Jobs
 	CreateJob(ctx context.Context, j *Job) error
 	GetJob(ctx context.Context, id string) (*Job, error)
+	ActiveJobIDs(ctx context.Context) (map[string]struct{}, error)
+	CancelJob(ctx context.Context, jobID string, now time.Time) (*Job, error)
 	// ClaimItem moves an item from queued to running. It returns false when the
 	// item was already claimed, which makes processing idempotent after a
 	// restart or a duplicate queue entry.
@@ -44,6 +49,8 @@ type Store interface {
 	PurgeOutputs(ctx context.Context, now time.Time, grace, ttl time.Duration) ([]OutputRef, error)
 	// PurgeJobs removes finished jobs older than cutoff and returns their ids.
 	PurgeJobs(ctx context.Context, cutoff time.Time) ([]string, error)
+	// Vacuum reclaims unused SQLite pages via incremental vacuum.
+	Vacuum(ctx context.Context) error
 
 	Ping(ctx context.Context) error
 	Close() error

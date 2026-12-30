@@ -54,7 +54,14 @@ func New(root string, secret []byte) (*Store, error) {
 		return nil, fmt.Errorf("blobs: resolve %s: %w", root, err)
 	}
 	root = filepath.Clean(abs)
-	for _, dir := range []string{root, filepath.Join(root, "voices"), filepath.Join(root, "out")} {
+	for _, dir := range []string{
+		root,
+		filepath.Join(root, "voices"),
+		filepath.Join(root, "out"),
+		filepath.Join(root, "staging"),
+		filepath.Join(root, "asr"),
+		filepath.Join(root, "separate"),
+	} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("blobs: create %s: %w", dir, err)
 		}
@@ -167,20 +174,38 @@ func (s *Store) Discard(path string) error {
 	return nil
 }
 
-// OutputPath is where one rendered text is written.
+// OutputPath is where one rendered text is written (defaults to wav).
 func (s *Store) OutputPath(jobID string, index int) (string, error) {
+	return s.OutputPathWithFormat(jobID, index, "wav")
+}
+
+// OutputPathWithFormat returns the output path for a given audio format (wav, opus, m4a).
+func (s *Store) OutputPathWithFormat(jobID string, index int, format string) (string, error) {
 	if !safeID.MatchString(jobID) {
 		return "", fmt.Errorf("blobs: unsafe job id %q", jobID)
 	}
 	if index < 0 || index > 10_000 {
 		return "", fmt.Errorf("blobs: unsafe index %d", index)
 	}
-	return filepath.Join(s.root, "out", jobID, strconv.Itoa(index)+".wav"), nil
+	ext := strings.ToLower(strings.TrimSpace(format))
+	switch ext {
+	case "", "wav":
+		ext = "wav"
+	case "opus", "m4a":
+	default:
+		return "", fmt.Errorf("blobs: unsupported format %q", format)
+	}
+	return filepath.Join(s.root, "out", jobID, strconv.Itoa(index)+"."+ext), nil
 }
 
-// PrepareOutput creates the job directory and returns the target path.
+// PrepareOutput creates the job directory and returns the target wav path.
 func (s *Store) PrepareOutput(jobID string, index int) (string, error) {
-	path, err := s.OutputPath(jobID, index)
+	return s.PrepareOutputWithFormat(jobID, index, "wav")
+}
+
+// PrepareOutputWithFormat creates the job directory and returns the format-specific output path.
+func (s *Store) PrepareOutputWithFormat(jobID string, index int, format string) (string, error) {
+	path, err := s.OutputPathWithFormat(jobID, index, format)
 	if err != nil {
 		return "", err
 	}
@@ -190,25 +215,180 @@ func (s *Store) PrepareOutput(jobID string, index int) (string, error) {
 	return path, nil
 }
 
-// OpenOutput opens a rendered file for streaming.
+// OpenOutput opens a rendered file for streaming (tries opus, m4a, then wav).
 func (s *Store) OpenOutput(jobID string, index int) (*os.File, error) {
-	path, err := s.OutputPath(jobID, index)
-	if err != nil {
-		return nil, err
+	for _, ext := range []string{"opus", "m4a", "wav"} {
+		path, err := s.OutputPathWithFormat(jobID, index, ext)
+		if err != nil {
+			return nil, err
+		}
+		f, err := os.Open(path)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
-	return os.Open(path)
+	return nil, os.ErrNotExist
 }
 
-// RemoveOutput deletes one rendered file. Missing files are not an error.
+// RemoveOutput deletes one rendered file across all supported formats. Missing files are not an error.
 func (s *Store) RemoveOutput(jobID string, index int) error {
-	path, err := s.OutputPath(jobID, index)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, ext := range []string{"opus", "m4a", "wav"} {
+		path, err := s.OutputPathWithFormat(jobID, index, ext)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
+}
+
+// SaveStaging streams an upload into data/staging/<id>.staging with size enforcement.
+func (s *Store) SaveStaging(id string, r io.Reader, maxBytes int64) (string, int64, error) {
+	if !safeID.MatchString(id) {
+		return "", 0, fmt.Errorf("blobs: unsafe staging id %q", id)
+	}
+	dir := filepath.Join(s.root, "staging")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", 0, fmt.Errorf("blobs: create staging dir: %w", err)
+	}
+	tmp := filepath.Join(dir, id+".staging")
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	if err != nil {
+		return "", 0, fmt.Errorf("blobs: create staging file: %w", err)
+	}
+	limited := &limitReader{r: r, remaining: maxBytes + 1}
+	written, copyErr := io.Copy(file, limited)
+	closeErr := file.Close()
+	if copyErr == nil && written > maxBytes {
+		copyErr = fmt.Errorf("%w: %d bytes", ErrTooLarge, maxBytes)
+	}
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return "", 0, copyErr
+		}
+		return "", 0, closeErr
+	}
+	if written == 0 {
+		_ = os.Remove(tmp)
+		return "", 0, errors.New("blobs: empty upload")
+	}
+	return tmp, written, nil
+}
+
+// ASRDir returns and creates data/asr/<taskID>.
+func (s *Store) ASRDir(taskID string) (string, error) {
+	if !safeID.MatchString(taskID) {
+		return "", fmt.Errorf("blobs: unsafe task id %q", taskID)
+	}
+	dir := filepath.Join(s.root, "asr", taskID)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// RemoveASR deletes data/asr/<taskID>.
+func (s *Store) RemoveASR(taskID string) error {
+	if !safeID.MatchString(taskID) {
+		return fmt.Errorf("blobs: unsafe task id %q", taskID)
+	}
+	return os.RemoveAll(filepath.Join(s.root, "asr", taskID))
+}
+
+// SeparateDir returns and creates data/separate/<taskID>.
+func (s *Store) SeparateDir(taskID string) (string, error) {
+	if !safeID.MatchString(taskID) {
+		return "", fmt.Errorf("blobs: unsafe task id %q", taskID)
+	}
+	dir := filepath.Join(s.root, "separate", taskID)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// RemoveSeparate deletes data/separate/<taskID>.
+func (s *Store) RemoveSeparate(taskID string) error {
+	if !safeID.MatchString(taskID) {
+		return fmt.Errorf("blobs: unsafe task id %q", taskID)
+	}
+	return os.RemoveAll(filepath.Join(s.root, "separate", taskID))
+}
+
+// ReapStaging deletes files/dirs in data/staging older than cutoff.
+// When cutoff is zero, everything inside data/staging is deleted (boot sweep).
+func (s *Store) ReapStaging(cutoff time.Time) (int, int64) {
+	dir := filepath.Join(s.root, "staging")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	removed := 0
+	var reclaimed int64
+	for _, entry := range entries {
+		full := filepath.Join(dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if !cutoff.IsZero() && info.ModTime().After(cutoff) {
+			continue
+		}
+		size := dirSize(full)
+		if err := os.RemoveAll(full); err == nil {
+			removed++
+			reclaimed += size
+		}
+	}
+	return removed, reclaimed
+}
+
+// ReapOrphans scans a data subdirectory (voices, out, asr, separate) and deletes
+// entries not present in activeIDs whose mtime is at or before cutoff.
+func (s *Store) ReapOrphans(subdir string, activeIDs map[string]struct{}, cutoff time.Time) (int, int64) {
+	dir := filepath.Join(s.root, subdir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0
+	}
+	removed := 0
+	var reclaimed int64
+	for _, entry := range entries {
+		if _, ok := activeIDs[entry.Name()]; ok {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if !cutoff.IsZero() && info.ModTime().After(cutoff) {
+			continue
+		}
+		size := dirSize(full)
+		if err := os.RemoveAll(full); err == nil {
+			removed++
+			reclaimed += size
+		}
+	}
+	return removed, reclaimed
+}
+
+func dirSize(path string) int64 {
+	var total int64
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // RemoveJobDir deletes every rendered file of a job.

@@ -47,14 +47,18 @@ type Item struct {
 
 // Job is a submitted array of texts. Its items are loaded together with it.
 type Job struct {
-	ID         string     `json:"job_id"`
-	VoiceID    string     `json:"voice_id"`
-	Status     JobStatus  `json:"status"`
-	Total      int        `json:"total"`
-	Done       int        `json:"done"`
-	CreatedAt  time.Time  `json:"created_at"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
-	Items      []*Item    `json:"-"`
+	ID            string     `json:"job_id"`
+	VoiceID       string     `json:"voice_id"`
+	VoiceType     string     `json:"voice_type,omitempty"`
+	PresetVoiceID string     `json:"preset_voice_id,omitempty"`
+	Language      string     `json:"language,omitempty"`
+	Format        string     `json:"format,omitempty"`
+	Status        JobStatus  `json:"status"`
+	Total         int        `json:"total"`
+	Done          int        `json:"done"`
+	CreatedAt     time.Time  `json:"created_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	Items         []*Item    `json:"-"`
 }
 
 // Settle recomputes Done and Status from the item states. It returns the job

@@ -261,7 +261,7 @@ func TestRejectsInvalidSubmission(t *testing.T) {
 		want int
 	}{
 		{"empty texts", map[string]any{"voice_id": voiceID, "texts": []string{}}, http.StatusBadRequest},
-		{"too many texts", map[string]any{"voice_id": voiceID, "texts": repeat("a", 21)}, http.StatusBadRequest},
+		{"too many texts", map[string]any{"voice_id": voiceID, "texts": repeat("a", 51)}, http.StatusBadRequest},
 		{"text too long", map[string]any{"voice_id": voiceID, "texts": []string{strings.Repeat("a", 501)}}, http.StatusBadRequest},
 		{"unknown voice", map[string]any{"voice_id": "v_missing", "texts": []string{"hi"}}, http.StatusNotFound},
 		{"bad format", map[string]any{"voice_id": voiceID, "texts": []string{"hi"}, "format": "mp3"}, http.StatusBadRequest},

@@ -30,17 +30,22 @@ CREATE TABLE IF NOT EXISTS voices (
   duration_ms   INTEGER NOT NULL,
   sample_rate   INTEGER NOT NULL,
   created_at    TEXT NOT NULL,
+  last_used_at  TEXT NOT NULL DEFAULT '',
   deleted_at    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
-  id          TEXT PRIMARY KEY,
-  voice_id    TEXT NOT NULL,
-  status      TEXT NOT NULL,
-  total       INTEGER NOT NULL,
-  done        INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL,
-  finished_at TEXT
+  id              TEXT PRIMARY KEY,
+  voice_id        TEXT NOT NULL,
+  voice_type      TEXT NOT NULL DEFAULT 'clone',
+  preset_voice_id TEXT NOT NULL DEFAULT '',
+  language        TEXT NOT NULL DEFAULT 'auto',
+  format          TEXT NOT NULL DEFAULT 'wav',
+  status          TEXT NOT NULL,
+  total           INTEGER NOT NULL,
+  done            INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  finished_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 
@@ -61,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_items_status ON job_items(status, job_id);
 
 // Open creates the database file, applies the schema and returns the store.
 func Open(path string) (*SQLite, error) {
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=auto_vacuum(INCREMENTAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -73,7 +78,21 @@ func Open(path string) (*SQLite, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
+	migrateColumns(db)
 	return &SQLite{db: db}, nil
+}
+
+func migrateColumns(db *sql.DB) {
+	alters := []string{
+		`ALTER TABLE voices ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN voice_type TEXT NOT NULL DEFAULT 'clone'`,
+		`ALTER TABLE jobs ADD COLUMN preset_voice_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE jobs ADD COLUMN language TEXT NOT NULL DEFAULT 'auto'`,
+		`ALTER TABLE jobs ADD COLUMN format TEXT NOT NULL DEFAULT 'wav'`,
+	}
+	for _, stmt := range alters {
+		_, _ = db.Exec(stmt)
+	}
 }
 
 // Ping implements domain.Store.
@@ -84,10 +103,14 @@ func (s *SQLite) Close() error { return s.db.Close() }
 
 // CreateVoice implements domain.Store.
 func (s *SQLite) CreateVoice(ctx context.Context, v *domain.Voice) error {
+	lastUsed := v.LastUsedAt
+	if lastUsed.IsZero() {
+		lastUsed = v.CreatedAt
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO voices (id, name, transcript, sample_path, sample_sha256, duration_ms, sample_rate, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		v.ID, v.Name, v.Transcript, v.SamplePath, v.SampleSHA256, v.DurationMS, v.SampleRate, ts(v.CreatedAt))
+		`INSERT INTO voices (id, name, transcript, sample_path, sample_sha256, duration_ms, sample_rate, created_at, last_used_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.ID, v.Name, v.Transcript, v.SamplePath, v.SampleSHA256, v.DurationMS, v.SampleRate, ts(v.CreatedAt), ts(lastUsed))
 	return err
 }
 
@@ -153,16 +176,126 @@ func (s *SQLite) DeleteVoice(ctx context.Context, id string, at time.Time) error
 	return nil
 }
 
+// TouchVoice updates last_used_at when a voice is referenced by a job.
+func (s *SQLite) TouchVoice(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE voices SET last_used_at = ? WHERE id = ? AND deleted_at IS NULL`, ts(at), id)
+	return err
+}
+
+// PurgeVoices soft-deletes voices unused since cutoff and returns their IDs.
+func (s *SQLite) PurgeVoices(ctx context.Context, cutoff time.Time) ([]string, error) {
+	cut := ts(cutoff)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM voices WHERE deleted_at IS NULL
+		 AND ((last_used_at <> '' AND last_used_at <= ?) OR (last_used_at = '' AND created_at <= ?))`,
+		cut, cut)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	now := ts(time.Now().UTC())
+	for _, id := range ids {
+		if _, err := s.db.ExecContext(ctx, `UPDATE voices SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, now, id); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// ActiveVoiceIDs returns all non-deleted voice IDs.
+func (s *SQLite) ActiveVoiceIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM voices WHERE deleted_at IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// ActiveJobIDs returns all job IDs currently stored in SQLite.
+func (s *SQLite) ActiveJobIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// CancelJob marks remaining queued/running items failed and settles the job.
+func (s *SQLite) CancelJob(ctx context.Context, jobID string, now time.Time) (*domain.Job, error) {
+	if _, err := s.GetJob(ctx, jobID); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE job_items SET status = ?, error_code = ?, error_message = ?
+		 WHERE job_id = ? AND status IN (?, ?)`,
+		string(domain.ItemFailed), domain.ItemErrorInternal, "job cancelled by client",
+		jobID, string(domain.ItemQueued), string(domain.ItemRunning)); err != nil {
+		return nil, err
+	}
+	return s.SettleJob(ctx, jobID, now)
+}
+
+// Vacuum runs SQLite incremental vacuum to reclaim freed pages.
+func (s *SQLite) Vacuum(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(100)`)
+	return err
+}
+
 // CreateJob implements domain.Store.
 func (s *SQLite) CreateJob(ctx context.Context, j *domain.Job) error {
+	voiceType := j.VoiceType
+	if voiceType == "" {
+		voiceType = "clone"
+	}
+	lang := j.Language
+	if lang == "" {
+		lang = "auto"
+	}
+	format := j.Format
+	if format == "" {
+		format = "wav"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO jobs (id, voice_id, status, total, done, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		j.ID, j.VoiceID, string(j.Status), j.Total, 0, ts(j.CreatedAt)); err != nil {
+		`INSERT INTO jobs (id, voice_id, voice_type, preset_voice_id, language, format, status, total, done, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.VoiceID, voiceType, j.PresetVoiceID, lang, format, string(j.Status), j.Total, 0, ts(j.CreatedAt)); err != nil {
 		return err
 	}
 	stmt, err := tx.PrepareContext(ctx,
@@ -185,8 +318,10 @@ func (s *SQLite) GetJob(ctx context.Context, id string) (*domain.Job, error) {
 	var created string
 	var finished sql.NullString
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, voice_id, status, total, done, created_at, finished_at FROM jobs WHERE id = ?`, id).
-		Scan(&j.ID, &j.VoiceID, &j.Status, &j.Total, &j.Done, &created, &finished)
+		`SELECT id, voice_id, voice_type, preset_voice_id, language, format, status, total, done, created_at, finished_at
+		 FROM jobs WHERE id = ?`, id).
+		Scan(&j.ID, &j.VoiceID, &j.VoiceType, &j.PresetVoiceID, &j.Language, &j.Format,
+			&j.Status, &j.Total, &j.Done, &created, &finished)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.NewError(domain.CodeNotFound, "job %s not found", id)
 	}

@@ -49,6 +49,12 @@ func (s *Server) handleCreateVoice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	voiceID := "v_" + domain.NewID()
+	committed := false
+	defer func() {
+		if !committed {
+			s.abortUpload(voiceID)
+		}
+	}()
 	name, transcript := "", ""
 	staging := ""
 	var size int64
@@ -192,6 +198,7 @@ func (s *Server) handleCreateVoice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, s.opts.Logger, err)
 		return
 	}
+	committed = true
 	s.opts.Logger.Info("voice created", "voice_id", voiceID, "bytes", size,
 		"duration_ms", probe.DurationMS, "sha256", sha)
 	writeJSON(w, http.StatusCreated, toVoiceResponse(voice))

@@ -14,7 +14,18 @@ type Voice struct {
 	DurationMS   int        `json:"duration_ms"`
 	SampleRate   int        `json:"sample_rate"`
 	CreatedAt    time.Time  `json:"created_at"`
+	LastUsedAt   time.Time  `json:"-"`
 	DeletedAt    *time.Time `json:"-"`
+}
+
+// PresetVoice describes a built-in non-cloned voice exposed by GET /v1/preset-voices.
+type PresetVoice struct {
+	ID          string `json:"preset_voice_id"`
+	Name        string `json:"name"`
+	Language    string `json:"language"`
+	Gender      string `json:"gender"`
+	Style       string `json:"style"`
+	Description string `json:"description"`
 }
 
 // Deleted reports whether the voice was soft deleted.

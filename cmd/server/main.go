@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/luoruofeng/voice-clone-web/internal/asr"
 	"github.com/luoruofeng/voice-clone-web/internal/audio"
 	"github.com/luoruofeng/voice-clone-web/internal/blobs"
 	"github.com/luoruofeng/voice-clone-web/internal/cleaner"
@@ -22,7 +23,9 @@ import (
 	"github.com/luoruofeng/voice-clone-web/internal/observability"
 	"github.com/luoruofeng/voice-clone-web/internal/ratelimit"
 	"github.com/luoruofeng/voice-clone-web/internal/security"
+	"github.com/luoruofeng/voice-clone-web/internal/separate"
 	"github.com/luoruofeng/voice-clone-web/internal/store"
+	"github.com/luoruofeng/voice-clone-web/internal/translate"
 	"github.com/luoruofeng/voice-clone-web/internal/tts"
 	"github.com/luoruofeng/voice-clone-web/internal/worker"
 )
@@ -100,7 +103,34 @@ func run() int {
 		logger.Warn("recovered jobs after restart", "jobs", len(recovered))
 	}
 
-	go runCleaner(ctx, logger, db, files, cfg)
+	asrSvc := asr.NewService(files, nil, time.Now)
+	sepSvc := separate.NewService(files, time.Now)
+	transProvider := translate.NewFromEnv()
+
+	c, err := cleaner.New(cleaner.Options{
+		Store:       db,
+		Files:       files,
+		ASR:         asrSvc,
+		Separate:    sepSvc,
+		Logger:      logger,
+		Grace:       cfg.Limits.OutputGrace,
+		OutputTTL:   cfg.Limits.OutputTTL,
+		JobTTL:      cfg.Limits.JobTTL,
+		VoiceTTL:    cfg.Limits.VoiceTTL,
+		StagingTTL:  cfg.Limits.StagingTTL,
+		TaskTTL:     cfg.Limits.TaskTTL,
+		OrphanGrace: cfg.Limits.OrphanGrace,
+		MinFreeDisk: cfg.Limits.MinFreeDisk,
+		Interval:    cfg.Limits.CleanerInterval,
+	})
+	if err != nil {
+		logger.Error("build cleaner", "error", err)
+		return 1
+	}
+	if _, err := c.BootSweep(ctx); err != nil {
+		logger.Warn("boot sweep warning", "error", err)
+	}
+	go c.Run(ctx)
 
 	prober := audio.NewProber()
 	if !prober.Available() {
@@ -108,11 +138,14 @@ func run() int {
 	}
 	api := httpapi.New(httpapi.Options{
 		Config: cfg, Logger: logger,
-		Auth:    security.NewAPIKeyValidator(cfg.Auth.APIKey),
-		Limiter: ratelimit.NewMemory(),
-		Store:   db, Blobs: files, Worker: queue,
-		Prober: prober,
-		TTS:    engine,
+		Auth:      security.NewAPIKeyValidator(cfg.Auth.APIKey),
+		Limiter:   ratelimit.NewMemory(),
+		Store:     db, Blobs: files, Worker: queue,
+		Prober:    prober,
+		TTS:       engine,
+		ASR:       asrSvc,
+		Translate: transProvider,
+		Separate:  sepSvc,
 	})
 	server := &http.Server{
 		Addr:              cfg.HTTP.Addr,
@@ -173,23 +206,4 @@ func buildEngine(cfg *config.Config, logger *slog.Logger) (tts.Client, func(), e
 		return nil, nil, err
 	}
 	return client, func() { _ = client.Close() }, nil
-}
-
-// runCleaner deletes expired outputs and finished job rows. It is the only
-// background loop of the service.
-func runCleaner(ctx context.Context, logger *slog.Logger, db *store.SQLite, files *blobs.Store, cfg *config.Config) {
-	c, err := cleaner.New(cleaner.Options{
-		Store:     db,
-		Files:     files,
-		Logger:    logger,
-		Grace:     cfg.Limits.OutputGrace,
-		OutputTTL: cfg.Limits.OutputTTL,
-		JobTTL:    cfg.Limits.JobTTL,
-		Interval:  5 * time.Minute,
-	})
-	if err != nil {
-		logger.Error("build cleaner", "error", err)
-		return
-	}
-	c.Run(ctx)
 }

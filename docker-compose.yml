@@ -6,6 +6,16 @@
 #
 # 真实模型权重不进镜像：放到 ./weights 后由 WORKER_WEIGHTS_SHA256 校验。
 services:
+  web:
+    build:
+      context: .
+      dockerfile: deployments/Dockerfile.web
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
   api:
     build:
       context: .
@@ -18,6 +28,8 @@ services:
       VC_DATA_DIR: /data
       VC_INFERENCE_MODE: grpc
       VC_INFERENCE_QWEN3_ADDR: qwen3-tts:50051
+      VC_COOP_COEP: "true"
+      VC_ALLOW_BROWSER_SESSION: "true"
       VC_LOG_LEVEL: info
     volumes:
       - vc-data:/data

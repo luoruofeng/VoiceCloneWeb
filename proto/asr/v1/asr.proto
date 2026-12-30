@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package asr.v1;
+
+option go_package = "github.com/luoruofeng/voice-clone-web/gen/asr/v1;asrv1";
+
+service ASRService {
+  rpc Transcribe(TranscribeRequest) returns (TranscribeResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+message TranscribeRequest {
+  string audio_path = 1;
+  string language_hint = 2; // ISO 639-1 or "auto"
+}
+
+message WordTimestamp {
+  string text = 1;
+  int32 start_ms = 2;
+  int32 end_ms = 3;
+  float confidence = 4;
+}
+
+message TranscribeResponse {
+  string detected_language = 1;
+  repeated WordTimestamp words = 2;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ready = 1;
+  string model_version = 2;
+}

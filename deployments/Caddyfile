@@ -1,0 +1,29 @@
+{
+	auto_https off
+}
+
+:80 {
+	header {
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		X-Content-Type-Options "nosniff"
+	}
+
+	# Reverse proxy API + zero-buffering SSE
+	handle /v1/* {
+		reverse_proxy api:8080 {
+			flush_interval -1
+		}
+	}
+
+	handle /health/* {
+		reverse_proxy api:8080
+	}
+
+	# Serve React 19 SPA static bundle
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

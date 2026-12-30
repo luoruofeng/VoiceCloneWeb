@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -15,10 +17,16 @@ import (
 	"github.com/luoruofeng/voice-clone-web/internal/security"
 )
 
+const sessionCookieName = "vc_session"
+
 type middleware struct {
-	logger  *slog.Logger
-	auth    security.TokenValidator
-	limiter ratelimit.Limiter
+	logger          *slog.Logger
+	auth            security.TokenValidator
+	sessionSigner   *security.SessionSigner
+	allowSession    bool
+	corsOrigins     []string
+	enableCOOPCOEP  bool
+	limiter         ratelimit.Limiter
 }
 
 // statusWriter records the status code for access logs.
@@ -103,23 +111,83 @@ func (m *middleware) logging(next http.Handler) http.Handler {
 	})
 }
 
-// authenticate accepts X-Api-Key (or a bearer token) and rejects anonymous
-// callers before they can consume GPU time.
+// cors adds configurable Cross-Origin Resource Sharing headers and handles
+// preflight OPTIONS requests for browser clients.
+func (m *middleware) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && m.isAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Request-Id, X-Session-Token")
+			w.Header().Set("Access-Control-Expose-Headers", "Retry-After, X-Request-Id, X-RateLimit-Limit, X-RateLimit-Remaining, Content-Disposition")
+			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Max-Age", "86400")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (m *middleware) isAllowedOrigin(origin string) bool {
+	for _, allowed := range m.corsOrigins {
+		if allowed == "*" || allowed == origin {
+			return true
+		}
+	}
+	return false
+}
+
+// coopCoep sets Cross-Origin Isolation headers required for SharedArrayBuffer
+// (multi-threaded WASM & high-performance Worker media pipelines).
+func (m *middleware) coopCoep(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if m.enableCOOPCOEP {
+			w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+			w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authenticate accepts X-Api-Key (or Bearer token) for programmatic callers,
+// and an HMAC-signed anonymous browser session cookie/header when enabled.
 func (m *middleware) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := r.Header.Get("X-Api-Key")
 		if token == "" {
 			token = bearerOf(r.Header.Get("Authorization"))
 		}
-		if token == "" {
-			writeError(w, r, m.logger, domain.NewError(domain.CodeUnauthenticated, "missing api key"))
+		if token != "" {
+			if err := m.auth.Validate(r.Context(), token); err != nil {
+				writeError(w, r, m.logger, domain.NewError(domain.CodeUnauthenticated, "invalid api key"))
+				return
+			}
+			next.ServeHTTP(w, r)
 			return
 		}
-		if err := m.auth.Validate(r.Context(), token); err != nil {
-			writeError(w, r, m.logger, domain.NewError(domain.CodeUnauthenticated, "invalid api key"))
-			return
+		if m.allowSession && m.sessionSigner != nil {
+			sessionToken := r.Header.Get("X-Session-Token")
+			if sessionToken == "" {
+				if c, err := r.Cookie(sessionCookieName); err == nil {
+					sessionToken = c.Value
+				}
+			}
+			if sessionToken == "" {
+				sessionToken = r.URL.Query().Get("session_token")
+			}
+			if sessionToken != "" {
+				if _, err := m.sessionSigner.Verify(sessionToken); err == nil {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
 		}
-		next.ServeHTTP(w, r)
+		writeError(w, r, m.logger, domain.NewError(domain.CodeUnauthenticated, "missing api key"))
 	})
 }
 
@@ -135,7 +203,8 @@ func (m *middleware) rateLimit(limit int, window time.Duration) func(http.Handle
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			route := chi.RouteContext(r.Context()).RoutePattern()
-			allowed, remaining, err := m.limiter.Allow(r.Context(), route, limit, window)
+			key := route + ":" + clientIP(r)
+			allowed, remaining, err := m.limiter.Allow(r.Context(), key, limit, window)
 			if err != nil {
 				// Fail open: a broken limiter must not take the API down.
 				m.logger.Warn("rate limiter unavailable", "error", err)
@@ -152,6 +221,22 @@ func (m *middleware) rateLimit(limit int, window time.Duration) func(http.Handle
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
+			return strings.TrimSpace(first)
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 // bodyLimit rejects oversized bodies before they are read and caps the reader so

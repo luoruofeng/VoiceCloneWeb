@@ -25,6 +25,22 @@ paths:
                 type: object
                 properties:
                   status: { type: string, example: ok }
+  /v1/session:
+    post:
+      summary: 签发浏览器匿名会话令牌与 Cookie
+      security: []
+      responses:
+        "200":
+          description: 会话令牌
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_id: { type: string }
+                  token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/voices:
     post:
       summary: 上传参考音频并创建音色
@@ -89,6 +105,26 @@ paths:
         "204": { description: 已删除 }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+  /v1/preset-voices:
+    get:
+      summary: 获取内置预设音色列表
+      parameters:
+        - name: language
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: 预设音色列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/PresetVoice" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /v1/jobs:
     post:
       summary: 提交一批文本
@@ -101,19 +137,27 @@ paths:
           application/json:
             schema:
               type: object
-              required: [voice_id, texts]
+              required: [texts]
               properties:
                 voice_id: { type: string }
+                voice_type:
+                  type: string
+                  enum: [clone, preset]
+                  default: clone
+                preset_voice_id: { type: string }
+                language:
+                  type: string
+                  default: auto
                 texts:
                   type: array
                   minItems: 1
-                  maxItems: 20
+                  maxItems: 50
                   items:
                     type: string
                     maxLength: 500
                 format:
                   type: string
-                  enum: [wav]
+                  enum: [wav, opus, m4a]
                   default: wav
                 sample_rate:
                   type: integer
@@ -156,6 +200,207 @@ paths:
               schema: { $ref: "#/components/schemas/Job" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      summary: 取消批次任务并清理已生成输出
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: 已取消 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/jobs/{jobId}/events:
+    get:
+      summary: SSE 实时推送逐句合成进度
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: text/event-stream 进度事件流
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/asr:
+    post:
+      summary: 上传压缩音轨并提交词级语音识别任务
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                language_hint: { type: string, default: auto }
+      responses:
+        "202":
+          description: ASR 任务已入队
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id: { type: string }
+                  status: { type: string }
+                  poll_url: { type: string }
+                  created_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+  /v1/asr/{taskId}:
+    get:
+      summary: 查询 ASR 任务结果与词级时间轴
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: ASR 任务状态与词级时间戳
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ASRTask" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      summary: 取消并清理 ASR 任务
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: 已取消 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/translate:
+    post:
+      summary: 批量字幕翻译与可选语法规整（无状态）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TranslateRequest" }
+      responses:
+        "200":
+          description: 翻译结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TranslateResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/audio/separate:
+    post:
+      summary: 提交人声与背景环境音分离任务
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "202":
+          description: 分离任务已入队
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id: { type: string }
+                  status: { type: string }
+                  poll_url: { type: string }
+                  ambient_url: { type: string }
+                  created_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/audio/separate/{taskId}:
+    get:
+      summary: 查询人声/背景音分离任务状态
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 分离任务状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id: { type: string }
+                  status: { type: string }
+                  ambient_url: { type: string }
+                  created_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/audio/separate/{taskId}/ambient:
+    get:
+      summary: 下载分离出的背景环境音 (ambient.opus)
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 背景环境音
+          content:
+            audio/ogg:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "410": { $ref: "#/components/responses/Gone" }
+  /v1/diarize:
+    post:
+      summary: 多说话人分离（最多 4 位说话人 S1-S4）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                max_speakers: { type: integer, minimum: 1, maximum: 4, default: 2 }
+                segments:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      index: { type: integer }
+                      start_ms: { type: integer }
+                      end_ms: { type: integer }
+      responses:
+        "200":
+          description: 说话人分配结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  speaker_count: { type: integer }
+                  segments:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        speaker_id: { type: string }
+                        confidence: { type: number }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /v1/audio/{token}:
     get:
       summary: 下载一段合成音频
@@ -194,6 +439,68 @@ components:
         duration_ms: { type: integer }
         sample_rate: { type: integer }
         created_at: { type: string, format: date-time }
+    PresetVoice:
+      type: object
+      properties:
+        preset_voice_id: { type: string }
+        name: { type: string }
+        language: { type: string }
+        gender: { type: string }
+        style: { type: string }
+        description: { type: string }
+    WordTimestamp:
+      type: object
+      properties:
+        text: { type: string }
+        start_ms: { type: integer }
+        end_ms: { type: integer }
+        confidence: { type: number }
+    ASRTask:
+      type: object
+      properties:
+        task_id: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        language_hint: { type: string }
+        detected_language: { type: string }
+        words:
+          type: array
+          items: { $ref: "#/components/schemas/WordTimestamp" }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+    TranslateLine:
+      type: object
+      properties:
+        index: { type: integer }
+        text: { type: string }
+    TranslateRequest:
+      type: object
+      required: [source_lang, target_langs, lines]
+      properties:
+        source_lang: { type: string }
+        target_langs:
+          type: array
+          items: { type: string }
+        lines:
+          type: array
+          items: { $ref: "#/components/schemas/TranslateLine" }
+        normalize_source: { type: boolean, default: false }
+        mode: { type: string, enum: [fast, llm], default: fast }
+    TranslateResponse:
+      type: object
+      properties:
+        normalized_source_lines:
+          type: array
+          items: { $ref: "#/components/schemas/TranslateLine" }
+        translations:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              lines:
+                type: array
+                items: { $ref: "#/components/schemas/TranslateLine" }
+              empty_count: { type: integer }
     Job:
       type: object
       properties:

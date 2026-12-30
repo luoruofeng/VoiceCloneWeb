@@ -36,19 +36,24 @@ type Config struct {
 
 // HTTP holds server hardening parameters.
 type HTTP struct {
-	Addr              string
-	ReadHeaderTimeout time.Duration
-	ReadTimeout       time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
-	ShutdownTimeout   time.Duration
-	MaxHeaderBytes    int
-	MaxBodyBytes      int64
+	Addr               string
+	ReadHeaderTimeout  time.Duration
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	IdleTimeout        time.Duration
+	ShutdownTimeout    time.Duration
+	MaxHeaderBytes     int
+	MaxBodyBytes       int64
+	CORSAllowedOrigins []string
+	EnableCOOPCOEP     bool
+	StaticDir          string
 }
 
-// Auth holds the single shared API key.
+// Auth holds the single shared API key and browser session settings.
 type Auth struct {
-	APIKey string
+	APIKey              string
+	AllowBrowserSession bool
+	SessionTTL          time.Duration
 }
 
 // Storage holds the local data directory settings.
@@ -90,6 +95,11 @@ type Limits struct {
 	JobTTL          time.Duration
 	OutputTTL       time.Duration
 	OutputGrace     time.Duration
+	VoiceTTL        time.Duration
+	StagingTTL      time.Duration
+	TaskTTL         time.Duration
+	OrphanGrace     time.Duration
+	CleanerInterval time.Duration
 	DownloadTTL     time.Duration
 	MinFreeDisk     int64
 }
@@ -117,8 +127,13 @@ func Load() (*Config, error) {
 	cfg.HTTP.WriteTimeout = envDuration("VC_HTTP_WRITE_TIMEOUT", cfg.HTTP.WriteTimeout)
 	cfg.HTTP.IdleTimeout = envDuration("VC_HTTP_IDLE_TIMEOUT", cfg.HTTP.IdleTimeout)
 	cfg.HTTP.ShutdownTimeout = envDuration("VC_HTTP_SHUTDOWN_TIMEOUT", cfg.HTTP.ShutdownTimeout)
+	cfg.HTTP.CORSAllowedOrigins = envList("VC_CORS_ORIGINS", cfg.HTTP.CORSAllowedOrigins)
+	cfg.HTTP.EnableCOOPCOEP = envBool("VC_COOP_COEP", cfg.HTTP.EnableCOOPCOEP)
+	cfg.HTTP.StaticDir = env("VC_STATIC_DIR", cfg.HTTP.StaticDir)
 
 	cfg.Auth.APIKey = env("VC_API_KEY", cfg.Auth.APIKey)
+	cfg.Auth.AllowBrowserSession = envBool("VC_ALLOW_BROWSER_SESSION", cfg.Auth.AllowBrowserSession)
+	cfg.Auth.SessionTTL = envDuration("VC_SESSION_TTL", cfg.Auth.SessionTTL)
 
 	cfg.Storage.DataDir = env("VC_DATA_DIR", cfg.Storage.DataDir)
 	cfg.Storage.MaxUploadBytes = int64(envInt("VC_STORAGE_MAX_UPLOAD_MB", int(cfg.Storage.MaxUploadBytes/1e6))) * 1e6
@@ -147,6 +162,11 @@ func Load() (*Config, error) {
 	cfg.Limits.JobTTL = envDuration("VC_JOB_TTL", cfg.Limits.JobTTL)
 	cfg.Limits.OutputTTL = envDuration("VC_OUTPUT_TTL", cfg.Limits.OutputTTL)
 	cfg.Limits.OutputGrace = envDuration("VC_OUTPUT_GRACE", cfg.Limits.OutputGrace)
+	cfg.Limits.VoiceTTL = envDuration("VC_VOICE_TTL", cfg.Limits.VoiceTTL)
+	cfg.Limits.StagingTTL = envDuration("VC_STAGING_TTL", cfg.Limits.StagingTTL)
+	cfg.Limits.TaskTTL = envDuration("VC_TASK_TTL", cfg.Limits.TaskTTL)
+	cfg.Limits.OrphanGrace = envDuration("VC_ORPHAN_GRACE", cfg.Limits.OrphanGrace)
+	cfg.Limits.CleanerInterval = envDuration("VC_CLEANER_INTERVAL", cfg.Limits.CleanerInterval)
 	cfg.Limits.DownloadTTL = envDuration("VC_DOWNLOAD_TTL", cfg.Limits.DownloadTTL)
 	cfg.Limits.MinFreeDisk = int64(envInt("VC_MIN_FREE_DISK_MB", int(cfg.Limits.MinFreeDisk/1e6))) * 1e6
 
@@ -171,10 +191,16 @@ func Default() *Config {
 			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       90 * time.Second,
 			ShutdownTimeout:   25 * time.Second,
-			MaxHeaderBytes:    1 << 20,
-			MaxBodyBytes:      1 << 20,
+			MaxHeaderBytes:     1 << 20,
+			MaxBodyBytes:       1 << 20,
+			CORSAllowedOrigins: []string{"http://localhost:5173", "http://127.0.0.1:5173"},
+			EnableCOOPCOEP:     true,
 		},
-		Auth:    Auth{APIKey: DefaultAPIKey},
+		Auth: Auth{
+			APIKey:              DefaultAPIKey,
+			AllowBrowserSession: true,
+			SessionTTL:          24 * time.Hour,
+		},
 		Storage: Storage{DataDir: "data", MaxUploadBytes: 20 << 20},
 		Audio: Audio{
 			MinSeconds: 3, MaxSeconds: 30,
@@ -191,12 +217,17 @@ func Default() *Config {
 			Cooldown:         30 * time.Second,
 		},
 		Limits: Limits{
-			MaxTexts:        20,
+			MaxTexts:        50,
 			MaxCharsPerText: 500,
-			MaxTotalChars:   5000,
-			JobTTL:          time.Hour,
-			OutputTTL:       time.Hour,
-			OutputGrace:     10 * time.Minute,
+			MaxTotalChars:   15000,
+			JobTTL:          24 * time.Hour,
+			OutputTTL:       30 * time.Minute,
+			OutputGrace:     5 * time.Minute,
+			VoiceTTL:        24 * time.Hour,
+			StagingTTL:      10 * time.Minute,
+			TaskTTL:         30 * time.Minute,
+			OrphanGrace:     15 * time.Minute,
+			CleanerInterval: 2 * time.Minute,
 			DownloadTTL:     15 * time.Minute,
 			MinFreeDisk:     1 << 30,
 		},
@@ -307,4 +338,28 @@ func envDuration(key string, def time.Duration) time.Duration {
 		}
 	}
 	return def
+}
+
+func envBool(key string, def bool) bool {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
+func envList(key string, def []string) []string {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
